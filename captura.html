@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Registrar Rostro - Registro de Personal</title>
-<script src="https://cdn.jsdelivr.net/npm/@vladmandic/face-api/dist/face-api.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/@vladmandic/face-api@1.7.15/dist/face-api.js"></script>
 <style>
   * { box-sizing: border-box; }
   body { margin: 0; font-family: -apple-system, Segoe UI, Roboto, Arial, sans-serif; background: #f1f5f9; color: #1e293b; }
@@ -37,6 +37,9 @@
   <h1>Registrar Rostro de Empleado</h1>
 
   <div class="card">
+    <label for="adminPass">Contraseña de administrador</label>
+    <input type="password" id="adminPass" style="width:100%;padding:10px;border:1px solid #cbd5e1;border-radius:8px;">
+
     <label for="empresaSelect">Empresa</label>
     <select id="empresaSelect"></select>
 
@@ -70,7 +73,7 @@
   const APPS_SCRIPT_URL = 'https://script.google.com/macros/s/AKfycbyZVzV_VAwL-r1rGLJdC-ZzkIeeIyUDFILXvU-lxtHbU3XaQRFU3tjYR8OjVb99bHrU/exec';
   // =====================================================================
 
-  const FACE_MODEL_URL = 'https://cdn.jsdelivr.net/npm/@vladmandic/face-api/model';
+  const FACE_MODEL_URL = 'https://cdn.jsdelivr.net/npm/@vladmandic/face-api@1.7.15/model';
 
   let empleadosCache = [];
   let modelsReady = false;
@@ -94,6 +97,7 @@
   }
 
   async function callBackend(payload) {
+    payload.adminPass = document.getElementById('adminPass').value;
     if (APPS_SCRIPT_URL.indexOf('PEGA_AQUI') !== -1) throw new Error('Falta configurar APPS_SCRIPT_URL en este archivo.');
     const res = await fetch(APPS_SCRIPT_URL, {
       method: 'POST',
@@ -116,7 +120,8 @@
         empresaSelect.appendChild(opt);
       });
       if (data.companies.length === 0) { setStatus('No hay empresas configuradas todavía.', 'warn'); return; }
-      await cargarEmpleados();
+      if (document.getElementById('adminPass').value) await cargarEmpleados();
+      else setStatus('Escribe la contraseña de administrador.', '');
     } catch (e) {
       setStatus('No se pudo conectar con el backend: ' + e.message, 'err');
     }
@@ -145,6 +150,7 @@
     }
   }
   empresaSelect.addEventListener('change', cargarEmpleados);
+  document.getElementById('adminPass').addEventListener('change', cargarEmpleados);
   empleadoSelect.addEventListener('change', function () { detenerCamara(); actualizarEstadoEmpleado(); });
 
   function empleadoActual() {
@@ -193,6 +199,7 @@
       return;
     }
     video.srcObject = stream;
+    await video.play();
     toggleBtn.textContent = 'Detener cámara';
     captureRow.style.display = 'flex';
     empresaSelect.disabled = true;
@@ -220,24 +227,31 @@
     shotBtn.disabled = true;
     try {
       const opciones = new faceapi.TinyFaceDetectorOptions({ inputSize: 320, scoreThreshold: 0.5 });
-      const det = await faceapi.detectSingleFace(video, opciones).withFaceLandmarks().withFaceDescriptor();
-      if (!det) {
+      const muestras = [];
+      for (let i = 0; i < 8 && muestras.length < 3 && stream; i++) {
+        const det = await faceapi.detectSingleFace(video, opciones).withFaceLandmarks().withFaceDescriptor();
+        if (det) muestras.push(det.descriptor);
+        await new Promise(function (r) { setTimeout(r, 300); });
+      }
+      if (muestras.length < 3) {
         setStatus('No se detectó un rostro claro. Intenta con mejor luz.', 'warn');
-        shotBtn.disabled = false;
         return;
       }
-      const descriptor = Array.from(det.descriptor);
+      // Promedio de 3 muestras para mayor precision.
+      const descriptor = Array.from(muestras[0], function (_, k) {
+        return (muestras[0][k] + muestras[1][k] + muestras[2][k]) / 3;
+      });
       const data = await callBackend({
         action: 'guardarRostroEmpleado',
         empresaId: empresaSelect.value,
         empleadoId: emp.id,
         descriptor: descriptor,
       });
-      setStatus('✅ Rostro guardado para ' + data.nombre + '.', 'ok');
       detenerCamara();
       await cargarEmpleados();
       empleadoSelect.value = emp.id;
       actualizarEstadoEmpleado();
+      setStatus('✅ Rostro guardado para ' + data.nombre + '.', 'ok');
     } catch (e) {
       setStatus('No se pudo guardar: ' + e.message, 'err');
     } finally {
@@ -252,10 +266,10 @@
     setStatus('Quitando rostro...', '');
     try {
       const data = await callBackend({ action: 'guardarRostroEmpleado', empresaId: empresaSelect.value, empleadoId: emp.id, descriptor: null });
-      setStatus('Rostro eliminado para ' + data.nombre + '.', 'ok');
       await cargarEmpleados();
       empleadoSelect.value = emp.id;
       actualizarEstadoEmpleado();
+      setStatus('Rostro eliminado para ' + data.nombre + '.', 'ok');
     } catch (e) {
       setStatus('No se pudo quitar: ' + e.message, 'err');
     }
