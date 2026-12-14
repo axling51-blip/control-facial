@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Reconocimiento Facial - Registro de Personal</title>
-<script src="https://cdn.jsdelivr.net/npm/@vladmandic/face-api/dist/face-api.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/@vladmandic/face-api@1.7.15/dist/face-api.js"></script>
 <style>
   * { box-sizing: border-box; }
   body { margin: 0; font-family: -apple-system, Segoe UI, Roboto, Arial, sans-serif; background: #f1f5f9; color: #1e293b; }
@@ -41,6 +41,8 @@
     <label for="empresaSelect">Empresa</label>
     <select id="empresaSelect"></select>
 
+    <label for="motivoE">Motivo de entrada</label><select id="motivoE"></select>
+    <label for="motivoS">Motivo de salida</label><select id="motivoS"></select>
     <div class="video-wrap">
       <video id="video" autoplay muted playsinline></video>
     </div>
@@ -69,8 +71,8 @@
   const APPS_SCRIPT_URL = 'https://script.google.com/macros/s/AKfycbyZVzV_VAwL-r1rGLJdC-ZzkIeeIyUDFILXvU-lxtHbU3XaQRFU3tjYR8OjVb99bHrU/exec';
   // =====================================================================
 
-  const FACE_MODEL_URL = 'https://cdn.jsdelivr.net/npm/@vladmandic/face-api/model';
-  const FACE_MATCH_THRESHOLD = 0.55;
+  const FACE_MODEL_URL = 'https://cdn.jsdelivr.net/npm/@vladmandic/face-api@1.7.15/model';
+  const FACE_MATCH_THRESHOLD = 0.5;
   const RECONOCIMIENTO_COOLDOWN_MS = 5000;
 
   let empleadosCache = [];
@@ -78,11 +80,6 @@
   let motivosSalida = [];
   let modelsReady = false;
   let stream = null;
-  let loopTimer = null;
-  let ultimoMatchId = null;
-  let ultimoMatchDesde = 0;
-  let procesando = false;
-
   const statusEl = document.getElementById('status');
   const toggleBtn = document.getElementById('toggleBtn');
   const empresaSelect = document.getElementById('empresaSelect');
@@ -105,7 +102,17 @@
   setInterval(tick, 1000); tick();
 
   // ---- Llamadas al backend (Content-Type text/plain evita el preflight CORS) ----
+  function token() {
+    let t = localStorage.getItem('facial_token');
+    if (!t) {
+      t = (prompt('Token de este equipo (hoja Config, clave kioskToken):') || '').trim();
+      localStorage.setItem('facial_token', t);
+    }
+    return t;
+  }
+
   async function callBackend(payload) {
+    if (payload.action !== 'getCompanies') payload.token = token();
     if (APPS_SCRIPT_URL.indexOf('PEGA_AQUI') !== -1) {
       throw new Error('Falta configurar APPS_SCRIPT_URL en este archivo.');
     }
@@ -115,6 +122,7 @@
       body: JSON.stringify(payload),
     });
     const data = await res.json();
+    if (/Token del equipo/.test(data.error || '')) localStorage.removeItem('facial_token');
     if (!data.ok) throw new Error(data.error || 'Error desconocido del servidor.');
     return data;
   }
@@ -153,6 +161,8 @@
       empleadosCache = data.empleados;
       motivosEntrada = data.motivosEntrada;
       motivosSalida = data.motivosSalida;
+      llenar('motivoE', motivosEntrada);
+      llenar('motivoS', motivosSalida);
       toggleBtn.disabled = false;
       setStatus(empleadosCache.length
         ? empleadosCache.length + ' empleado(s) con rostro registrado. Listo para activar la cámara.'
@@ -163,6 +173,18 @@
     }
   }
   empresaSelect.addEventListener('change', cargarRostrosEmpresa);
+
+  function llenar(id, lista) {
+    const sel = document.getElementById(id);
+    sel.innerHTML = '';
+    lista.forEach(function (m) { sel.add(new Option(m.nombre, m.id)); });
+  }
+
+  // Refresca los rostros cada 5 minutos sin detener la camara.
+  setInterval(async function () {
+    if (!empresaSelect.value) return;
+    try { empleadosCache = (await callBackend({ action: 'getFaces', empresaId: empresaSelect.value })).empleados; } catch (e) {}
+  }, 300000);
 
   // ---- Modelos y deteccion facial ----
   async function asegurarModelos() {
@@ -200,25 +222,36 @@
     return (mejor && mejorDist < FACE_MATCH_THRESHOLD) ? mejor : null;
   }
 
+  let iniciando = false;
+  let turno = 0;            // invalida ciclos anteriores
+  let candidatoId = null;   // exige dos lecturas seguidas
+  let bloqueadoId = null;   // ya registrado: debe retirarse de la camara
+  let ausencias = 0;
+
   async function iniciarCamara() {
-    const ok = await asegurarModelos();
-    if (!ok) return;
+    if (iniciando) return;
+    iniciando = true;
+    toggleBtn.disabled = true;
     try {
+      if (!(await asegurarModelos())) return;
       stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: 'user' }, audio: false });
+      video.srcObject = stream;
+      await video.play();
+      toggleBtn.textContent = 'Detener cámara';
+      empresaSelect.disabled = true;
+      setStatus('Buscando un rostro frente a la cámara...', '');
+      ciclo(++turno);
     } catch (e) {
-      setStatus('No se pudo acceder a la cámara. Revisa los permisos del navegador.', 'err');
-      return;
+      detenerCamara();
+      setStatus('No se pudo abrir la cámara (' + e.name + '). Revisa los permisos.', 'err');
+    } finally {
+      iniciando = false;
+      toggleBtn.disabled = false;
     }
-    video.srcObject = stream;
-    toggleBtn.textContent = 'Detener cámara';
-    empresaSelect.disabled = true;
-    setStatus('Buscando un rostro frente a la cámara...', '');
-    ciclo();
   }
 
   function detenerCamara() {
-    if (loopTimer) clearTimeout(loopTimer);
-    loopTimer = null;
+    turno++;
     if (stream) { stream.getTracks().forEach(function (t) { t.stop(); }); stream = null; }
     video.srcObject = null;
     toggleBtn.textContent = 'Activar cámara';
@@ -230,47 +263,45 @@
     if (stream) detenerCamara(); else iniciarCamara();
   });
 
-  async function ciclo() {
-    if (!stream) return;
-    if (!procesando) {
-      try {
-        const opciones = new faceapi.TinyFaceDetectorOptions({ inputSize: 320, scoreThreshold: 0.5 });
-        const det = await faceapi.detectSingleFace(video, opciones).withFaceLandmarks().withFaceDescriptor();
-        if (det) {
-          const match = mejorCoincidencia(det.descriptor);
-          if (match) {
-            const ahora = Date.now();
-            if (ultimoMatchId !== match.id || (ahora - ultimoMatchDesde) > RECONOCIMIENTO_COOLDOWN_MS) {
-              ultimoMatchId = match.id;
-              ultimoMatchDesde = ahora;
-              procesando = true;
-              await registrar(match);
-              procesando = false;
-            } else {
-              setStatus('Rostro reconocido: ' + match.nombre + ' (ya registrado hace poco)', 'ok');
-            }
-          } else {
-            setStatus('Rostro detectado, pero no coincide con ningún empleado.', 'warn');
-          }
+  async function ciclo(miTurno) {
+    if (miTurno !== turno) return;
+    let espera = 700;
+    try {
+      const opciones = new faceapi.TinyFaceDetectorOptions({ inputSize: 320, scoreThreshold: 0.5 });
+      const det = await faceapi.detectSingleFace(video, opciones).withFaceLandmarks().withFaceDescriptor();
+      if (miTurno !== turno) return;
+      const match = det ? mejorCoincidencia(det.descriptor) : null;
+      if (bloqueadoId !== null) {
+        ausencias = (match && match.id === bloqueadoId) ? 0 : ausencias + 1;
+        if (ausencias >= 3) bloqueadoId = null;
+      }
+      if (!match) {
+        candidatoId = null;
+        if (bloqueadoId === null) setStatus(det ? 'Rostro no reconocido.' : 'Buscando un rostro frente a la cámara...', det ? 'warn' : '');
+      } else if (match.id !== bloqueadoId) {
+        if (candidatoId === match.id) {
+          bloqueadoId = match.id;
+          ausencias = 0;
+          candidatoId = null;
+          await registrar(match);
+          espera = 3000;
         } else {
-          setStatus('Buscando un rostro frente a la cámara...', '');
+          candidatoId = match.id;
         }
-      } catch (e) { /* frame fallido, se reintenta */ }
-    }
-    loopTimer = setTimeout(ciclo, 700);
+      }
+    } catch (e) { console.warn(e); }
+    if (miTurno === turno) setTimeout(function () { ciclo(miTurno); }, espera);
   }
 
   async function registrar(emp) {
     setStatus('Registrando a ' + emp.nombre + '...', '');
     try {
-      const motivoE = motivosEntrada[0] ? motivosEntrada[0].id : '';
-      const motivoS = motivosSalida[0] ? motivosSalida[0].id : '';
       const data = await callBackend({
         action: 'registrarPorRostro',
         empresaId: empresaSelect.value,
         empleadoId: emp.id,
-        motivoEntradaId: motivoE,
-        motivoSalidaId: motivoS,
+        motivoEntradaId: document.getElementById('motivoE').value,
+        motivoSalidaId: document.getElementById('motivoS').value,
       });
       setStatus((data.tipo === 'Entrada' ? '✅ Entrada' : '➡️ Salida') + ' registrada: ' + data.nombre + ' — ' + data.hora, 'ok');
       agregarAlLog(data);
@@ -283,7 +314,8 @@
     if (logEl.firstElementChild && logEl.firstElementChild.style.color === 'rgb(148, 163, 184)') logEl.innerHTML = '';
     const div = document.createElement('div');
     div.className = 'log-item';
-    div.innerHTML = '<span>' + data.nombre + '</span><span><span class="tag ' + (data.tipo === 'Entrada' ? 'ent' : 'sal') + '">' + data.tipo + '</span> · ' + data.hora + '</span>';
+    div.innerHTML = '<span></span><span><span class="tag ' + (data.tipo === 'Entrada' ? 'ent' : 'sal') + '">' + data.tipo + '</span> · ' + data.hora + '</span>';
+    div.firstChild.textContent = data.nombre;
     logEl.insertBefore(div, logEl.firstChild);
   }
 
